@@ -29,5 +29,9 @@ tracing.workspace = true
 [build-dependencies]
 tonic-prost-build = "0.14"
 
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
+tracing-subscriber.workspace = true
+
 [lints]
 workspace = true

@@ -36,6 +36,17 @@ public sealed record WindowsLocalRuntimeOptions(string Root)
     /// loopback listeners and catalog endpoint.
     /// </summary>
     public string? CollectorConfigPath { get; init; }
+    /// <summary>
+    /// Catalog and signed healthcheck RUST_LOG override: off, error, warn, info, debug or trace.
+    /// Null preserves inherited RUST_LOG, falling back to warn.
+    /// </summary>
+    public string? CatalogProcessLogLevel { get; init; }
+    /// <summary>
+    /// DFE collector RUST_LOG override: off, error, warn, info, debug or trace.
+    /// Null preserves inherited RUST_LOG, falling back to warn.
+    /// </summary>
+    public string? DataflowProcessLogLevel { get; init; }
+    /// <summary>Total preparation, signed catalog readiness and collector readiness budget.</summary>
     public TimeSpan StartupTimeout { get; init; } = TimeSpan.FromMinutes(3);
     /// <summary>Bound for each process to exit during <see cref="WindowsLocalRuntime.StopAsync"/>.</summary>
     public TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(85);
@@ -116,6 +127,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Timeouts must be positive.");
         if (options.CollectorConfigPath is { } config && (string.IsNullOrWhiteSpace(config) || !Path.IsPathFullyQualified(config)))
             throw new ArgumentException("CollectorConfigPath must be an absolute path.", nameof(options));
+        _ = ResolveProcessLogLevel(options, catalog: true);
         var runtime = new WindowsLocalRuntime(options);
         try
         {
@@ -134,6 +146,34 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         startup.CancelAfter(options.StartupTimeout);
+        var elapsed = Stopwatch.StartNew();
+        var phase = "preparation";
+        void SetPhase(string value)
+        {
+            phase = value;
+            options.Log?.Invoke(StartupDiagnostic(phase, elapsed.Elapsed, options.StartupTimeout));
+        }
+        SetPhase(phase);
+        try
+        {
+            startup.Token.ThrowIfCancellationRequested();
+            await StartProcessesAsync(startup.Token, cancellationToken, SetPhase).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is TimeoutException or OperationCanceledException &&
+            startup.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            var message = StartupDiagnostic(phase, elapsed.Elapsed, options.StartupTimeout) + " timed out";
+            options.Log?.Invoke(message);
+            throw new TimeoutException($"{message}. {error.Message}", error);
+        }
+    }
+
+    internal static string StartupDiagnostic(string phase, TimeSpan elapsed, TimeSpan budget) =>
+        $"ArrowCol startup phase={phase} elapsed_ms={elapsed.TotalMilliseconds:F0} total_budget_ms={budget.TotalMilliseconds:F0}";
+
+    [SupportedOSPlatform("windows")]
+    private async Task StartProcessesAsync(CancellationToken startup, CancellationToken caller, Action<string> setPhase)
+    {
         Directory.CreateDirectory(root);
         RejectReparsePoint(root);
         ownerLock = AcquireOwner(Path.Combine(root, "owner.lock"));
@@ -152,21 +192,26 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         foreach (var stale in Directory.EnumerateFiles(ddl, "*.sql")) File.Delete(stale);
         foreach (var dataset in Catalog.Datasets)
             File.WriteAllText(Path.Combine(ddl, dataset.Id + ".sql"), dataset.Ddl, new UTF8Encoding(false));
+        startup.ThrowIfCancellationRequested();
 
+        setPhase("catalog_signed_readiness");
         job = JobHandle.Create();
         catalogLog = OpenLog(Path.Combine(logDirectory, "catalog.log"));
         dataflowLog = OpenLog(Path.Combine(logDirectory, "dataflow.log"));
-        catalogProcess = Launch(CatalogExe, catalogLog, DeltaRoot,
+        catalogProcess = Launch(CatalogExe, catalogLog, DeltaRoot, ResolveProcessLogLevel(options, catalog: true),
             "--listen", CatalogListen, "--warehouse-root", new Uri(DeltaRoot).AbsoluteUri, "--state-dir", state,
             "--ddl-dir", ddl, "--ddl-auth-mode", "signed_identity", "--ingestion-layout", "--shutdown-on-stdin-eof");
-        await WaitReadyAsync(catalogProcess, catalogLog, "catalog", CatalogHealthyAsync, startup.Token, cancellationToken)
+        await WaitReadyAsync(catalogProcess, catalogLog, "catalog", CatalogHealthyAsync, startup, caller)
             .ConfigureAwait(false);
+        setPhase("collector_readiness");
         // The Delta variables configure the packaged collector's Delta exporter; a caller config owns its exporters.
         dataflowProcess = Launch(DataflowExe, dataflowLog, options.CollectorConfigPath is null ? DeltaRoot : null,
+            ResolveProcessLogLevel(options, catalog: false),
             "--config", collectorConfig);
         await WaitReadyAsync(dataflowProcess, dataflowLog, "collector", async token =>
             await OkAsync(ReadyUrl, token).ConfigureAwait(false) && await OkAsync(StatusUrl, token).ConfigureAwait(false),
-            startup.Token, cancellationToken).ConfigureAwait(false);
+            startup, caller).ConfigureAwait(false);
+        setPhase("ready");
         running = true;
         foreach (var (process, name, log) in new[] { (catalogProcess, "catalog", catalogLog), (dataflowProcess, "collector", dataflowLog) })
             process.Exited += (_, _) => Unexpected(process, name, log);
@@ -268,7 +313,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private Process Launch(string executable, BoundedLog log, string? deltaRoot, params string[] arguments)
+    private Process Launch(string executable, BoundedLog log, string? deltaRoot, string? logLevel, params string[] arguments)
     {
         var info = new ProcessStartInfo(Path.Combine(runtimeDirectory, executable))
         {
@@ -280,7 +325,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             WorkingDirectory = root,
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        SetEnvironment(info.Environment, keyFile, deltaRoot);
+        SetEnvironment(info.Environment, keyFile, deltaRoot, logLevel);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, line) => log.Write(line.Data);
         process.ErrorDataReceived += (_, line) => log.Write(line.Data);
@@ -333,6 +378,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         foreach (var argument in new[] { "--listen", CatalogListen, "--ddl-auth-mode", "signed_identity", "--healthcheck" })
             info.ArgumentList.Add(argument);
         info.Environment["ARROWCOL_CATALOG_DDL_IDENTITY_SECRET_FILE"] = keyFile;
+        SetProcessLogLevel(info.Environment, ResolveProcessLogLevel(options, catalog: true));
         using var check = new Process { StartInfo = info };
         check.OutputDataReceived += (_, _) => { };
         check.ErrorDataReceived += (_, _) => { };
@@ -372,8 +418,10 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     /// Replaces inherited <c>ARROWCOL_*</c> variables with the key file and, when <paramref name="deltaRoot"/> is set,
     /// the Delta root and hourly ingestion partitioning.
     /// </summary>
-    internal static void SetEnvironment(IDictionary<string, string?> environment, string keyFile, string? deltaRoot)
+    internal static void SetEnvironment(
+        IDictionary<string, string?> environment, string keyFile, string? deltaRoot, string? childProcessLogLevel = null)
     {
+        ValidateProcessLogLevel(childProcessLogLevel, nameof(childProcessLogLevel));
         foreach (var name in environment.Keys.Where(key => key.StartsWith("ARROWCOL_", StringComparison.OrdinalIgnoreCase)).ToList())
             environment.Remove(name);
         environment["ARROWCOL_CATALOG_DDL_IDENTITY_SECRET_FILE"] = keyFile;
@@ -382,7 +430,26 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
             environment["ARROWCOL_DELTA_ROOT"] = deltaRoot.Replace('\\', '/');
             environment["ARROWCOL_PARTITION_GRANULARITY"] = "hour";
         }
-        if (!environment.ContainsKey("RUST_LOG")) environment["RUST_LOG"] = "warn";
+        SetProcessLogLevel(environment, childProcessLogLevel);
+    }
+
+    private static void SetProcessLogLevel(IDictionary<string, string?> environment, string? level)
+    {
+        if (level is not null) environment["RUST_LOG"] = level;
+        else if (!environment.ContainsKey("RUST_LOG")) environment["RUST_LOG"] = "warn";
+    }
+
+    internal static string? ResolveProcessLogLevel(WindowsLocalRuntimeOptions options, bool catalog)
+    {
+        ValidateProcessLogLevel(options.CatalogProcessLogLevel, nameof(options.CatalogProcessLogLevel));
+        ValidateProcessLogLevel(options.DataflowProcessLogLevel, nameof(options.DataflowProcessLogLevel));
+        return catalog ? options.CatalogProcessLogLevel : options.DataflowProcessLogLevel;
+    }
+
+    private static void ValidateProcessLogLevel(string? level, string name)
+    {
+        if (level is not (null or "off" or "error" or "warn" or "info" or "debug" or "trace"))
+            throw new ArgumentException($"{name} must be off, error, warn, info, debug or trace.", name);
     }
 
     /// <summary>
@@ -552,9 +619,11 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
 
     private sealed record RuntimeManifest(int Version, Dictionary<string, string>? Files);
 
-    private sealed class BoundedLog(string path) : IDisposable
+    internal sealed class BoundedLog(string path) : IDisposable
     {
-        private const long Limit = 2 * 1024 * 1024;
+        private const long Limit = 1024L * 1024 * 1024;
+        private static readonly Regex AnsiStyle = new(
+            @"\x1B\[[0-9;:]*m", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
         private readonly Queue<string> tail = new();
         private StreamWriter? writer = Open(path);
         private static StreamWriter Open(string path) =>
@@ -563,6 +632,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         public void Write(string? line)
         {
             if (line is null) return;
+            line = AnsiStyle.Replace(line, "");
             lock (tail)
             {
                 if (writer is null) return;

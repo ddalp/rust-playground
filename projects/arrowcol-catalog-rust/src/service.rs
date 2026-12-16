@@ -35,6 +35,69 @@ const HISTORY_KEY: &str = "catalog.schemaHistory";
 const DROPPED_KEY: &str = "catalog.dropped";
 const INGESTION: &str = "__arrowcol_ingestion";
 
+struct InitializationProgress {
+    phase: &'static str,
+    started: std::time::Instant,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+    total: Option<usize>,
+    heartbeat: tokio::task::JoinHandle<()>,
+}
+
+impl InitializationProgress {
+    fn new(phase: &'static str, total: Option<usize>) -> Self {
+        let started = std::time::Instant::now();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tracing::info!(
+            phase,
+            total = total.unwrap_or(0),
+            total_known = total.is_some(),
+            "catalog initialization phase started"
+        );
+        let count = Arc::clone(&completed);
+        let heartbeat = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                tracing::warn!(
+                    phase,
+                    completed = count.load(std::sync::atomic::Ordering::Relaxed),
+                    total = total.unwrap_or(0),
+                    total_known = total.is_some(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "catalog initialization still in progress"
+                );
+            }
+        });
+        Self {
+            phase,
+            started,
+            completed,
+            total,
+            heartbeat,
+        }
+    }
+
+    fn advance(&self, count: usize) {
+        self.completed.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn finish(self) {
+        tracing::info!(
+            phase = self.phase,
+            completed = self.completed.load(std::sync::atomic::Ordering::Relaxed),
+            total = self.total.unwrap_or(0),
+            total_known = self.total.is_some(),
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            "catalog initialization phase complete"
+        );
+    }
+}
+
+impl Drop for InitializationProgress {
+    fn drop(&mut self) {
+        self.heartbeat.abort();
+    }
+}
+
 /// Standalone service configuration; all state paths are outside source control.
 #[derive(Clone, Debug)]
 pub struct CatalogConfig {
@@ -151,12 +214,14 @@ impl CatalogService {
         config: CatalogConfig,
         native: Option<Arc<crate::native::NativeCatalog>>,
     ) -> Result<Self> {
+        let started = std::time::Instant::now();
         if config.retained_events == 0 {
             bail!("retained_events must be positive");
         }
         if config.bootstrap_concurrency == 0 {
             bail!("bootstrap_concurrency must be positive");
         }
+        let progress = InitializationProgress::new("state", None);
         std::fs::create_dir_all(&config.state_dir)?;
         if !config.warehouse_root.contains("://") {
             std::fs::create_dir_all(&config.warehouse_root)?;
@@ -186,6 +251,8 @@ impl CatalogService {
             #[cfg(test)]
             fail_after_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
+        progress.finish();
+        let progress = InitializationProgress::new("discovery", None);
         let mut indexes = Vec::new();
         for entry in std::fs::read_dir(&service.config.state_dir)? {
             let path = entry?.path();
@@ -203,6 +270,9 @@ impl CatalogService {
         }
         let mut seen = std::collections::BTreeSet::new();
         indexes.retain(|entry| seen.insert((entry.identity.clone(), entry.location.clone())));
+        progress.advance(indexes.len());
+        progress.finish();
+        let progress = InitializationProgress::new("recovery", Some(indexes.len()));
         // Read Delta logs concurrently, but recover in index order exactly as a serial scan would.
         let mut reads = futures::stream::iter(indexes)
             .map(|entry| async move {
@@ -211,6 +281,7 @@ impl CatalogService {
             })
             .buffered(service.config.bootstrap_concurrency);
         while let Some((entry, snapshot)) = reads.next().await {
+            progress.advance(1);
             if service.state.lock().await.tables.contains_key(&entry.identity) {
                 continue;
             }
@@ -237,12 +308,14 @@ impl CatalogService {
                 service.state.lock().await.tables.insert(entry.identity, table);
             }
         }
+        progress.finish();
         if let Some(dir) = &service.config.ddl_dir {
             let mut files = std::fs::read_dir(dir)?
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<std::io::Result<Vec<_>>>()?;
             files.retain(|path| path.extension().is_some_and(|extension| extension == "sql"));
             files.sort();
+            let progress = InitializationProgress::new("ddl_seeding", Some(files.len()));
             let mut batch: Vec<Seed> = Vec::new();
             for file in files {
                 let sql = std::fs::read_to_string(&file)?;
@@ -264,7 +337,7 @@ impl CatalogService {
                         .iter()
                         .any(|seed| seed.identity == *identity || seed.location == *location)
                 }) {
-                    service.seed_tables(std::mem::take(&mut batch)).await?;
+                    service.seed_tables(std::mem::take(&mut batch), &progress).await?;
                 }
                 if let Some((identity, location)) = target {
                     batch.push(Seed {
@@ -279,16 +352,23 @@ impl CatalogService {
                         .apply_sql(&sql)
                         .await
                         .with_context(|| format!("seed {}", file.display()))?;
+                    progress.advance(1);
                 }
             }
-            service.seed_tables(batch).await?;
+            service.seed_tables(batch, &progress).await?;
+            progress.finish();
         }
+        tracing::info!(
+            table_count = service.state.lock().await.tables.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "catalog initialization complete"
+        );
         Ok(service)
     }
 
     /// Runs independent seed CREATEs concurrently, then publishes them in file order so
     /// catalog state and CES event IDs match a serial bootstrap.
-    async fn seed_tables(&self, seeds: Vec<Seed>) -> Result<()> {
+    async fn seed_tables(&self, seeds: Vec<Seed>, progress: &InitializationProgress) -> Result<()> {
         let mut prepared = futures::stream::iter(seeds)
             .map(|seed| {
                 let service = self.clone();
@@ -300,6 +380,7 @@ impl CatalogService {
             .buffered(self.config.bootstrap_concurrency);
         while let Some(prepared) = prepared.next().await {
             self.publish(prepared.context("seed task failed")??).await?;
+            progress.advance(1);
         }
         Ok(())
     }

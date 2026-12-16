@@ -555,10 +555,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -585,6 +587,7 @@ dependencies = [
  "futures",
  "hmac",
  "opentelemetry 0.31.0",
+ "otel-arrow-dfe-quiver",
  "prost 0.14.4",
  "reqwest 0.12.28",
  "serde",

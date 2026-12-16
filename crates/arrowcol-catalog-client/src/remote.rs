@@ -33,6 +33,8 @@ const CES_WATCH_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/Watch";
 const CES_TABLE_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/GetTable";
 const CES_SNAPSHOT_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/GetSnapshot";
 const FLIGHT_DO_PUT_PATH: &str = "/arrow.flight.protocol.FlightService/DoPut";
+const INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 type RpcClient = rpc::schema_catalog_client::SchemaCatalogClient<Channel>;
 
@@ -147,13 +149,19 @@ impl RemoteCatalogClient {
         if maximum_age.is_zero() {
             return Err(failure("catalog maximum cache age must be positive"));
         }
+        let started = Instant::now();
         let channel = Endpoint::from_shared(endpoint.to_owned())
             .map_err(|error| failure(format!("invalid catalog endpoint: {error}")))?
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
+            // The transport cap must not truncate the initial snapshot deadline.
+            // Every ordinary RPC/Flight request below retains its shorter 10s deadline.
+            .timeout(INITIAL_SNAPSHOT_TIMEOUT)
             .connect()
             .await
-            .map_err(|error| failure(format!("catalog connection failed: {error}")))?;
+            .map_err(|error| {
+                startup_warning("connect", "transport_connect", None, started.elapsed());
+                failure(format!("catalog connection failed: {error}"))
+            })?;
         let client = Arc::new(Self {
             rpc: RpcClient::new(channel.clone()).max_decoding_message_size(crate::MAX_CATALOG_RESPONSE_BYTES),
             channel,
@@ -162,7 +170,7 @@ impl RemoteCatalogClient {
             signer,
             counters: Counters::default(),
         });
-        client.reconcile().await?;
+        client.reconcile_snapshot(true).await?;
         tokio::spawn(Self::watch_loop(Arc::downgrade(&client)));
         Ok(client)
     }
@@ -188,42 +196,70 @@ impl RemoteCatalogClient {
     /// # Errors
     /// Returns transport, epoch or invalid committed-history errors.
     pub async fn reconcile(&self) -> CatalogResult<()> {
-        let generation = self.cache.lock().await.generation;
-        let mut request = Request::new(rpc::Empty {});
-        self.signer
-            .sign_message(&mut request, CES_SNAPSHOT_PATH)
-            .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
-        let snapshot = self
-            .rpc_call()
-            .get_snapshot(request)
-            .await
-            .map_err(|status| rpc_error("get_snapshot", status))?
-            .into_inner();
-        let position = snapshot
-            .position
-            .ok_or_else(|| failure("catalog snapshot has no position"))?;
-        if position.epoch.is_empty() {
-            return Err(failure("catalog snapshot has no epoch"));
-        }
-        let mut tables = BTreeMap::new();
-        for snapshot in snapshot.tables {
-            let table = decode_table(snapshot)?;
-            if table.position != position {
-                return Err(failure("catalog snapshot tables have inconsistent watermarks"));
+        self.reconcile_snapshot(false).await
+    }
+
+    async fn reconcile_snapshot(&self, initial: bool) -> CatalogResult<()> {
+        let started = Instant::now();
+        let mut phase = "snapshot_sign";
+        let result: CatalogResult<usize> = async {
+            let generation = self.cache.lock().await.generation;
+            let mut request = Request::new(rpc::Empty {});
+            request.set_timeout(if initial { INITIAL_SNAPSHOT_TIMEOUT } else { RPC_TIMEOUT });
+            self.signer
+                .sign_message(&mut request, CES_SNAPSHOT_PATH)
+                .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
+            phase = "snapshot_rpc";
+            let snapshot = self
+                .rpc_call()
+                .get_snapshot(request)
+                .await
+                .map_err(|status| rpc_error("get_snapshot", status))?
+                .into_inner();
+            phase = "snapshot_decode";
+            let position = snapshot
+                .position
+                .ok_or_else(|| failure("catalog snapshot has no position"))?;
+            if position.epoch.is_empty() {
+                return Err(failure("catalog snapshot has no epoch"));
             }
-            let identity = table.versions[0].identity().clone();
-            if tables.insert(identity, table).is_some() {
-                return Err(failure("catalog snapshot contains duplicate tables"));
+            let mut tables = BTreeMap::new();
+            for snapshot in snapshot.tables {
+                let table = decode_table(snapshot)?;
+                if table.position != position {
+                    return Err(failure("catalog snapshot tables have inconsistent watermarks"));
+                }
+                let identity = table.versions[0].identity().clone();
+                if tables.insert(identity, table).is_some() {
+                    return Err(failure("catalog snapshot contains duplicate tables"));
+                }
+            }
+            phase = "snapshot_reconcile";
+            let mut cache = self.cache.lock().await;
+            if cache.generation != generation {
+                return Err(failure(
+                    "catalog changed during reconciliation; retry from a fresh snapshot",
+                ));
+            }
+            let table_count = tables.len();
+            cache.replace_snapshot(tables, position);
+            Ok(table_count)
+        }
+        .await;
+        if initial {
+            match &result {
+                Ok(table_count) => tracing::info!(
+                    operation = "get_snapshot",
+                    phase = "snapshot_ready",
+                    table_count,
+                    timeout_ms = INITIAL_SNAPSHOT_TIMEOUT.as_millis() as u64,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "catalog initial snapshot ready"
+                ),
+                Err(error) => startup_warning("get_snapshot", phase, error.grpc_status(), started.elapsed()),
             }
         }
-        let mut cache = self.cache.lock().await;
-        if cache.generation != generation {
-            return Err(failure(
-                "catalog changed during reconciliation; retry from a fresh snapshot",
-            ));
-        }
-        cache.replace_snapshot(tables, position);
-        Ok(())
+        result.map(|_| ())
     }
 
     async fn watch_loop(weak: Weak<Self>) {
@@ -265,6 +301,7 @@ impl RemoteCatalogClient {
     async fn watch_once(&self) -> CatalogResult<()> {
         let from = self.cache.lock().await.position.clone();
         let mut request = Request::new(rpc::EventsRequest { from });
+        request.set_timeout(RPC_TIMEOUT);
         self.signer
             .sign_message(&mut request, CES_WATCH_PATH)
             .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -297,6 +334,7 @@ impl RemoteCatalogClient {
                 }
                 _ = reconcile_tick.tick() => {
                     let mut request = Request::new(rpc::Empty {});
+                    request.set_timeout(RPC_TIMEOUT);
                     self.signer.sign_message(&mut request, CES_CURRENT_PATH).map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
                     let remote = self
                         .rpc_call()
@@ -338,6 +376,7 @@ impl FlightSqlDdlHandler for RemoteCatalogClient {
             }),
             ..FlightData::default()
         }]));
+        flight_request.set_timeout(RPC_TIMEOUT);
         self.signer
             .sign_payload(&mut flight_request, FLIGHT_DO_PUT_PATH, &payload)
             .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -443,6 +482,7 @@ impl CatalogClient for RemoteCatalogClient {
             };
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             let mut request = Request::new(table_request(identity));
+            request.set_timeout(RPC_TIMEOUT);
             self.signer
                 .sign_message(&mut request, CES_TABLE_PATH)
                 .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -487,6 +527,43 @@ impl CatalogClient for RemoteCatalogClient {
         let mut cache = self.cache.lock().await;
         cache.invalidate_table(identity);
     }
+}
+
+fn startup_warning(operation: &'static str, phase: &'static str, grpc_status: Option<&str>, elapsed: Duration) {
+    let diagnosis = match (phase, grpc_status) {
+        ("transport_connect", _) => {
+            "check catalog listener, endpoint, network reachability and transport configuration"
+        }
+        ("snapshot_sign", _) => "check the configured catalog identity key and local clock",
+        ("snapshot_decode", _) => "check catalog/client compatibility and committed snapshot integrity",
+        ("snapshot_reconcile", _) => {
+            "catalog changed during initial reconciliation; retry startup with a stable catalog"
+        }
+        (_, Some("unauthenticated" | "permission_denied")) => {
+            "check shared catalog identity key, permissions and clock alignment"
+        }
+        (_, Some("deadline_exceeded" | "cancelled")) => {
+            "check catalog snapshot latency and server load against the existing RPC timeout"
+        }
+        (_, Some("resource_exhausted" | "out_of_range")) => {
+            "check catalog response size limits and server resource limits"
+        }
+        (_, Some("unavailable")) => "check catalog readiness, server logs and network availability",
+        _ => "check catalog server logs and snapshot protocol compatibility",
+    };
+    tracing::warn!(
+        operation,
+        phase,
+        grpc_status = grpc_status.unwrap_or("none"),
+        elapsed_ms = elapsed.as_millis() as u64,
+        timeout_ms = if phase == "transport_connect" {
+            5_000_u64
+        } else {
+            INITIAL_SNAPSHOT_TIMEOUT.as_millis() as u64
+        },
+        diagnosis,
+        "catalog startup failed"
+    );
 }
 
 fn failure(message: impl Into<String>) -> CatalogError {
@@ -607,6 +684,256 @@ mod tests {
     use arrowcol_catalog::{CatalogErrorCode, CatalogErrorOrigin, CatalogResult};
     use arrowcol_protocol::TableIdentity;
     use tonic::Status;
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("log lock poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn capture(future: impl std::future::Future<Output = ()>) -> String {
+        use tracing::instrument::WithSubscriber;
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        future.with_subscriber(subscriber).await;
+        String::from_utf8_lossy(&log.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned()
+    }
+
+    #[derive(Clone)]
+    struct SnapshotServer {
+        response: Result<rpc::CatalogSnapshot, Status>,
+        delay: std::time::Duration,
+    }
+
+    #[tonic::async_trait]
+    impl rpc::schema_catalog_server::SchemaCatalog for SnapshotServer {
+        type WatchStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<rpc::ChangeEvent, Status>> + Send>>;
+
+        async fn get_snapshot(
+            &self,
+            _: tonic::Request<rpc::Empty>,
+        ) -> Result<tonic::Response<rpc::CatalogSnapshot>, Status> {
+            tokio::time::sleep(self.delay).await;
+            self.response.clone().map(tonic::Response::new)
+        }
+
+        async fn watch(
+            &self,
+            _: tonic::Request<rpc::EventsRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, Status> {
+            Ok(tonic::Response::new(Box::pin(futures::stream::pending())))
+        }
+
+        async fn prepare_table(
+            &self,
+            _: tonic::Request<rpc::PrepareTableRequest>,
+        ) -> Result<tonic::Response<rpc::TableSnapshot>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn promote_table(
+            &self,
+            _: tonic::Request<rpc::PromoteTableRequest>,
+        ) -> Result<tonic::Response<rpc::TableSnapshot>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn get_current_event_id(
+            &self,
+            _: tonic::Request<rpc::Empty>,
+        ) -> Result<tonic::Response<rpc::EventPosition>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn get_events(
+            &self,
+            _: tonic::Request<rpc::EventsRequest>,
+        ) -> Result<tonic::Response<rpc::EventsResponse>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+
+        async fn get_table(
+            &self,
+            _: tonic::Request<rpc::TableRequest>,
+        ) -> Result<tonic::Response<rpc::TableSnapshot>, Status> {
+            Err(Status::unimplemented("test"))
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_connection_failure_warns_once_without_endpoint_secrets() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        drop(listener);
+        let signer = crate::InternalRequestSigner::from_secret(b"startup-test-key-at-least-32-bytes".to_vec())?;
+        let output = capture(async {
+            assert!(
+                super::RemoteCatalogClient::connect_with_signer(&endpoint, std::time::Duration::from_secs(5), signer)
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+        assert_eq!(output.matches("catalog startup failed").count(), 1);
+        assert!(output.contains("phase=\"transport_connect\""));
+        assert!(output.contains("elapsed_ms="));
+        assert!(output.contains("check catalog listener"));
+        assert!(!output.contains(&endpoint));
+        assert!(!output.contains("startup-test-key"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_snapshot_diagnostics_are_safe_and_not_repeated_by_reconcile() -> anyhow::Result<()> {
+        for (response, expected_phase, expected_status) in [
+            (
+                Err(Status::deadline_exceeded(
+                    "SECRET_KEY schema_payload headers_do_not_log",
+                )),
+                "snapshot_rpc",
+                "deadline_exceeded",
+            ),
+            (
+                Err(Status::resource_exhausted("SECRET_KEY arbitrary remote detail")),
+                "snapshot_rpc",
+                "resource_exhausted",
+            ),
+            (
+                Err(Status::unauthenticated("SECRET_KEY")),
+                "snapshot_rpc",
+                "unauthenticated",
+            ),
+            (
+                Ok(rpc::CatalogSnapshot {
+                    position: None,
+                    tables: vec![],
+                }),
+                "snapshot_decode",
+                "none",
+            ),
+            (
+                Ok(rpc::CatalogSnapshot {
+                    position: Some(rpc::EventPosition {
+                        epoch: "test".into(),
+                        event_id: 0,
+                    }),
+                    tables: vec![],
+                }),
+                "snapshot_ready",
+                "none",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(rpc::schema_catalog_server::SchemaCatalogServer::new(SnapshotServer {
+                        response,
+                        delay: std::time::Duration::ZERO,
+                    }))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+            });
+            let signer = crate::InternalRequestSigner::from_secret(b"startup-test-key-at-least-32-bytes".to_vec())?;
+            let output = capture(async {
+                let result = super::RemoteCatalogClient::connect_with_signer(
+                    &endpoint,
+                    std::time::Duration::from_secs(5),
+                    signer,
+                )
+                .await;
+                if expected_phase == "snapshot_ready" {
+                    let client = result.unwrap_or_else(|error| panic!("snapshot failed: {error}"));
+                    assert!(client.reconcile().await.is_ok());
+                } else {
+                    assert!(result.is_err(), "initial reconciliation must fail closed");
+                }
+            })
+            .await;
+            server.abort();
+            let _ = server.await;
+            assert!(output.contains(&format!("phase=\"{expected_phase}\"")), "{output}");
+            assert!(output.contains("elapsed_ms="));
+            if expected_phase == "snapshot_ready" {
+                assert_eq!(output.matches("catalog initial snapshot ready").count(), 1);
+                assert!(output.contains("table_count=0"));
+                assert!(!output.contains("catalog startup failed"));
+            } else {
+                assert_eq!(output.matches("catalog startup failed").count(), 1);
+                assert!(output.contains(&format!("grpc_status=\"{expected_status}\"")));
+            }
+            assert!(!output.contains("SECRET_KEY"));
+            assert!(!output.contains("schema_payload"));
+            assert!(!output.contains("headers_do_not_log"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initial_snapshot_uses_thirty_seconds_but_reconcile_still_uses_ten() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+        for delay in [Duration::from_secs(11), Duration::from_secs(31)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(rpc::schema_catalog_server::SchemaCatalogServer::new(SnapshotServer {
+                        response: Ok(rpc::CatalogSnapshot {
+                            position: Some(rpc::EventPosition {
+                                epoch: "delayed".into(),
+                                event_id: 0,
+                            }),
+                            tables: vec![],
+                        }),
+                        delay,
+                    }))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+            });
+            let signer = crate::InternalRequestSigner::from_secret(b"startup-test-key-at-least-32-bytes".to_vec())?;
+            let started = Instant::now();
+            let result =
+                super::RemoteCatalogClient::connect_with_signer(&endpoint, Duration::from_secs(60), signer).await;
+            if delay == Duration::from_secs(11) {
+                let client = result?;
+                assert!(
+                    started.elapsed() >= Duration::from_secs(11),
+                    "initial snapshot was truncated by the old 10s cap"
+                );
+                let reconciled = Instant::now();
+                assert!(
+                    client.reconcile().await.is_err(),
+                    "steady-state reconcile exceeded its 10s budget"
+                );
+                assert!(reconciled.elapsed() >= Duration::from_secs(9));
+                assert!(reconciled.elapsed() < Duration::from_secs(15));
+            } else {
+                assert!(result.is_err(), "initial snapshot exceeded its 30s budget");
+                assert!(started.elapsed() >= Duration::from_secs(29));
+                assert!(started.elapsed() < Duration::from_secs(35));
+            }
+            server.abort();
+            let _ = server.await;
+        }
+        Ok(())
+    }
 
     fn test_identity(table: &str) -> CatalogResult<TableIdentity> {
         identity_from_request(&rpc::TableRequest {

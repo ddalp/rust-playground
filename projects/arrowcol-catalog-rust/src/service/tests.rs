@@ -21,6 +21,55 @@ fn config(root: &Path) -> CatalogConfig {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn initialization_progress_is_bounded_and_stops_on_completion_or_failure() {
+    struct Writer(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("log lock poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || Writer(Arc::clone(&writer)))
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let text = || String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
+    let progress = InitializationProgress::new("ddl_seeding", Some(2000));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    assert!(!text().contains("still in progress"));
+    progress.advance(17);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let output = text();
+    assert_eq!(output.matches("still in progress").count(), 1);
+    assert!(output.contains("phase=\"ddl_seeding\" completed=17 total=2000"));
+    progress.finish();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(text().matches("still in progress").count(), 1);
+
+    let failed = InitializationProgress::new("recovery", Some(100));
+    tokio::task::yield_now().await;
+    drop(failed);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(text().matches("still in progress").count(), 1);
+}
+
 #[derive(Clone)]
 struct TableResponseGate {
     armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -828,6 +877,118 @@ async fn catalog_flight_rejects_anonymous_metadata_reads() -> Result<()> {
     .context("anonymous Flight metadata read must be rejected")?;
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
     Ok(())
+}
+
+/// Scenario: Quiver WAL recovery is blocked while initial catalog reconciliation uses the same runtime.
+/// Guarantees: The signed GetSnapshot finishes without releasing recovery or exposing an ingest-ready engine.
+#[tokio::test(flavor = "current_thread")]
+async fn initial_snapshot_progresses_while_quiver_recovery_is_blocked() -> Result<()> {
+    use otel_arrow_dfe_quiver::{
+        QuiverConfig, QuiverEngine,
+        record_bundle::{BundleDescriptor, PayloadRef, RecordBundle, SlotDescriptor, SlotId},
+    };
+
+    struct Bundle {
+        descriptor: BundleDescriptor,
+        batch: arrow_array::RecordBatch,
+    }
+    impl RecordBundle for Bundle {
+        fn descriptor(&self) -> &BundleDescriptor {
+            &self.descriptor
+        }
+        fn ingestion_time(&self) -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+        fn payload(&self, slot: SlotId) -> Option<PayloadRef<'_>> {
+            (slot == SlotId::new(0)).then_some(PayloadRef {
+                schema_fingerprint: [0; 32],
+                batch: &self.batch,
+            })
+        }
+    }
+    struct Release(std::sync::mpsc::Sender<()>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let quiver_config = QuiverConfig::default().with_data_dir(root.path().join("quiver"));
+    let initial = QuiverEngine::builder(quiver_config.clone()).build().await?;
+    initial
+        .ingest(&Bundle {
+            descriptor: BundleDescriptor::new(vec![SlotDescriptor::new(SlotId::new(0), "Logs")]),
+            batch: arrow_array::RecordBatch::try_from_iter([(
+                "value",
+                Arc::new(arrow_array::Int64Array::from(vec![42])) as arrow_array::ArrayRef,
+            )])?,
+        })
+        .await?;
+    initial.sync_wal().await?;
+    drop(initial); // Leave an unfinalized WAL bundle for real replay.
+
+    let service = CatalogService::open(config(&root.path().join("catalog-fixture"))).await?;
+    service
+        .apply_sql("CREATE TABLE arrowcol.default.recovery_probe (value BIGINT) USING DELTA")
+        .await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::schema_catalog_server(service.clone()))
+            .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            }),
+    );
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release = Release(release_tx);
+    let gate = std::sync::Mutex::new(Some((started_tx, release_rx)));
+    let recovering = tokio::spawn(
+        QuiverEngine::builder(quiver_config)
+            .with_wal_item_counter(Arc::new(move |_| {
+                if let Some((started, released)) = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+                {
+                    let _ = started.send(());
+                    released
+                        .recv_timeout(Duration::from_secs(60))
+                        .unwrap_or_else(|error| panic!("release WAL recovery: {error}"));
+                }
+                Some(1)
+            }))
+            .build(),
+    );
+    let result: Result<()> = async {
+        tokio::time::timeout(Duration::from_secs(30), started_rx).await??;
+        anyhow::ensure!(!recovering.is_finished(), "recovery must await the gate");
+        let client = tokio::time::timeout(
+            Duration::from_secs(30),
+            RemoteCatalogClient::connect_with_signer(
+                &endpoint,
+                Duration::from_secs(30),
+                InternalRequestSigner::from_secret(b"catalog-integration-key-at-least-32-bytes".to_vec())?,
+            ),
+        )
+        .await??;
+        let identity = name_identity(&["arrowcol".into(), "default".into(), "recovery_probe".into()])?;
+        anyhow::ensure!(client.table(&identity).await?.versions.len() == 1);
+        anyhow::ensure!(
+            client.metrics().misses == 0,
+            "table must come from the initial snapshot"
+        );
+        anyhow::ensure!(!recovering.is_finished(), "snapshot must complete before recovery");
+        Ok(())
+    }
+    .await;
+    drop(release);
+    let recovered = tokio::time::timeout(Duration::from_secs(30), recovering).await???;
+    recovered.shutdown().await?;
+    drop(recovered);
+    service.shutdown_watch_streams();
+    let _ = shutdown.send(());
+    server.await??;
+    result
 }
 
 /// Scenario: A full catalog snapshot outgrows tonic's 4 MiB default response limit, as a few hundred DMV tables do.

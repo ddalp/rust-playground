@@ -56,6 +56,20 @@ Committer extension augments generated metadata **before** the atomic write,
 then validates the final metadata/protocol pair. It preserves unrelated actions
 and optimistic concurrency; it never rewrites a committed log.
 
+## Startup diagnostics and timeouts
+
+| Surface | Diagnostic and effective budget |
+| --- | --- |
+| Catalog initialization | Info phase start/completion for `state`, `discovery`, `recovery` and optional `ddl_seeding`; includes counts (and whether the total is known) and completion elapsed time. Each active phase emits at most one warning per 10 seconds with progress/elapsed time; completion or failure stops that phase's heartbeat. `catalog initialization complete` includes loaded table count and total elapsed time. No schema payloads or per-table warning flood. |
+| DFE initial catalog transport | `catalog startup failed`, `phase=transport_connect`, `operation=connect`, `elapsed_ms`, `timeout_ms=5000` and a static diagnosis. TCP connection timeout remains **5 seconds**. |
+| DFE initial snapshot | Initial `GetSnapshot` allows **30 seconds**, without a shorter transport cap. Failure reports the bounded operation/phase (`snapshot_sign`, `snapshot_rpc`, `snapshot_decode`, `snapshot_reconcile`), gRPC status when present, elapsed/budget and a static diagnosis, not arbitrary remote error messages, headers, keys or schema bytes. Success emits `catalog initial snapshot ready` with count/timing. Admission still requires successful reconciliation. |
+| Steady state | Ordinary catalog RPCs, watch establishment and Flight DDL retain **10-second** deadlines. The startup notices are not repeated for periodic reconciliation/watch retries. Admission and drain budgets are unchanged. |
+| SDK supervisor | Separate caller-configurable total startup budget; see [Windows supervisor](windows-runtime.md#packaged-net-supervisor). Raising its total budget does not raise individual catalog RPC deadlines. |
+
+Info milestones need `RUST_LOG=info` or a suitable module filter; warnings are
+visible with the default `warn` filter. These diagnostics do not remove Delta
+discovery, recovery or storage provisioning, and do not change catalog protocols.
+
 ## Schema admission
 
 The [registration-last SDK workflow](sdk-generation.md#registration-last-contract-workflow)
