@@ -8,32 +8,28 @@ namespace Arrowcol.Sdk.Tests;
 public sealed class WindowsLocalRuntimeTests
 {
     [Fact]
-    public void ChildLogRotatesAtOneGiBInsteadOfTwoMiBAndKeepsOneBackup()
+    public void ChildLogDefaultLimitIsOneGiB()
+    {
+        Assert.Equal(1024L * 1024 * 1024, WindowsLocalRuntime.BoundedLog.DefaultLimit);
+    }
+
+    [Fact]
+    public void ChildLogRotatesAtExactLimitAndKeepsOneBackup()
     {
         var root = Directory.CreateTempSubdirectory("arrowcol-log-limit-");
         try
         {
             var path = Path.Combine(root.FullName, "dataflow.log");
-            void SetLength(long length)
-            {
-                using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write);
-                file.SetLength(length);
-            }
-            SetLength(2 * 1024 * 1024);
-            using (var log = new WindowsLocalRuntime.BoundedLog(path)) log.Write("retained beyond old limit");
-            Assert.False(File.Exists(path + ".1"));
-            Assert.True(new FileInfo(path).Length > 2 * 1024 * 1024);
-
-            const long limit = 1024L * 1024 * 1024;
+            const int limit = 4096;
             var newlineBytes = Encoding.UTF8.GetByteCount(Environment.NewLine);
-            SetLength(limit - newlineBytes - 1);
-            using (var log = new WindowsLocalRuntime.BoundedLog(path)) log.Write("");
+            File.WriteAllText(path, new string('x', limit - newlineBytes - 1));
+            using (var log = new WindowsLocalRuntime.BoundedLog(path, limit)) log.Write("");
             Assert.Equal(limit - 1, new FileInfo(path).Length);
             Assert.False(File.Exists(path + ".1"));
 
             File.WriteAllText(path + ".1", "previous backup");
-            SetLength(limit - newlineBytes);
-            using (var log = new WindowsLocalRuntime.BoundedLog(path))
+            File.WriteAllText(path, new string('x', limit - newlineBytes));
+            using (var log = new WindowsLocalRuntime.BoundedLog(path, limit))
             {
                 log.Write("");
                 Assert.Equal(limit, new FileInfo(path + ".1").Length);

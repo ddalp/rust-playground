@@ -33,7 +33,6 @@ const CES_WATCH_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/Watch";
 const CES_TABLE_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/GetTable";
 const CES_SNAPSHOT_PATH: &str = "/arrowcol.catalog.v1.SchemaCatalog/GetSnapshot";
 const FLIGHT_DO_PUT_PATH: &str = "/arrow.flight.protocol.FlightService/DoPut";
-const INITIAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 type RpcClient = rpc::schema_catalog_client::SchemaCatalogClient<Channel>;
@@ -153,9 +152,7 @@ impl RemoteCatalogClient {
         let channel = Endpoint::from_shared(endpoint.to_owned())
             .map_err(|error| failure(format!("invalid catalog endpoint: {error}")))?
             .connect_timeout(Duration::from_secs(5))
-            // The transport cap must not truncate the initial snapshot deadline.
-            // Every ordinary RPC/Flight request below retains its shorter 10s deadline.
-            .timeout(INITIAL_SNAPSHOT_TIMEOUT)
+            .timeout(RPC_TIMEOUT)
             .connect()
             .await
             .map_err(|error| {
@@ -205,7 +202,6 @@ impl RemoteCatalogClient {
         let result: CatalogResult<usize> = async {
             let generation = self.cache.lock().await.generation;
             let mut request = Request::new(rpc::Empty {});
-            request.set_timeout(if initial { INITIAL_SNAPSHOT_TIMEOUT } else { RPC_TIMEOUT });
             self.signer
                 .sign_message(&mut request, CES_SNAPSHOT_PATH)
                 .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -252,7 +248,7 @@ impl RemoteCatalogClient {
                     operation = "get_snapshot",
                     phase = "snapshot_ready",
                     table_count,
-                    timeout_ms = INITIAL_SNAPSHOT_TIMEOUT.as_millis() as u64,
+                    timeout_ms = RPC_TIMEOUT.as_millis() as u64,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "catalog initial snapshot ready"
                 ),
@@ -301,7 +297,6 @@ impl RemoteCatalogClient {
     async fn watch_once(&self) -> CatalogResult<()> {
         let from = self.cache.lock().await.position.clone();
         let mut request = Request::new(rpc::EventsRequest { from });
-        request.set_timeout(RPC_TIMEOUT);
         self.signer
             .sign_message(&mut request, CES_WATCH_PATH)
             .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -334,7 +329,6 @@ impl RemoteCatalogClient {
                 }
                 _ = reconcile_tick.tick() => {
                     let mut request = Request::new(rpc::Empty {});
-                    request.set_timeout(RPC_TIMEOUT);
                     self.signer.sign_message(&mut request, CES_CURRENT_PATH).map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
                     let remote = self
                         .rpc_call()
@@ -376,7 +370,6 @@ impl FlightSqlDdlHandler for RemoteCatalogClient {
             }),
             ..FlightData::default()
         }]));
-        flight_request.set_timeout(RPC_TIMEOUT);
         self.signer
             .sign_payload(&mut flight_request, FLIGHT_DO_PUT_PATH, &payload)
             .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -482,7 +475,6 @@ impl CatalogClient for RemoteCatalogClient {
             };
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             let mut request = Request::new(table_request(identity));
-            request.set_timeout(RPC_TIMEOUT);
             self.signer
                 .sign_message(&mut request, CES_TABLE_PATH)
                 .map_err(|error| failure(format!("catalog request signing failed: {error}")))?;
@@ -559,7 +551,7 @@ fn startup_warning(operation: &'static str, phase: &'static str, grpc_status: Op
         timeout_ms = if phase == "transport_connect" {
             5_000_u64
         } else {
-            INITIAL_SNAPSHOT_TIMEOUT.as_millis() as u64
+            RPC_TIMEOUT.as_millis() as u64
         },
         diagnosis,
         "catalog startup failed"
@@ -719,7 +711,6 @@ mod tests {
     #[derive(Clone)]
     struct SnapshotServer {
         response: Result<rpc::CatalogSnapshot, Status>,
-        delay: std::time::Duration,
     }
 
     #[tonic::async_trait]
@@ -728,9 +719,9 @@ mod tests {
 
         async fn get_snapshot(
             &self,
-            _: tonic::Request<rpc::Empty>,
+            request: tonic::Request<rpc::Empty>,
         ) -> Result<tonic::Response<rpc::CatalogSnapshot>, Status> {
-            tokio::time::sleep(self.delay).await;
+            assert!(!request.metadata().contains_key("grpc-timeout"));
             self.response.clone().map(tonic::Response::new)
         }
 
@@ -846,7 +837,6 @@ mod tests {
                 tonic::transport::Server::builder()
                     .add_service(rpc::schema_catalog_server::SchemaCatalogServer::new(SnapshotServer {
                         response,
-                        delay: std::time::Duration::ZERO,
                     }))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                     .await
@@ -871,6 +861,7 @@ mod tests {
             let _ = server.await;
             assert!(output.contains(&format!("phase=\"{expected_phase}\"")), "{output}");
             assert!(output.contains("elapsed_ms="));
+            assert!(output.contains("timeout_ms=10000"), "{output}");
             if expected_phase == "snapshot_ready" {
                 assert_eq!(output.matches("catalog initial snapshot ready").count(), 1);
                 assert!(output.contains("table_count=0"));
@@ -882,55 +873,6 @@ mod tests {
             assert!(!output.contains("SECRET_KEY"));
             assert!(!output.contains("schema_payload"));
             assert!(!output.contains("headers_do_not_log"));
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn initial_snapshot_uses_thirty_seconds_but_reconcile_still_uses_ten() -> anyhow::Result<()> {
-        use std::time::{Duration, Instant};
-        for delay in [Duration::from_secs(11), Duration::from_secs(31)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let endpoint = format!("http://{}", listener.local_addr()?);
-            let server = tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(rpc::schema_catalog_server::SchemaCatalogServer::new(SnapshotServer {
-                        response: Ok(rpc::CatalogSnapshot {
-                            position: Some(rpc::EventPosition {
-                                epoch: "delayed".into(),
-                                event_id: 0,
-                            }),
-                            tables: vec![],
-                        }),
-                        delay,
-                    }))
-                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                    .await
-            });
-            let signer = crate::InternalRequestSigner::from_secret(b"startup-test-key-at-least-32-bytes".to_vec())?;
-            let started = Instant::now();
-            let result =
-                super::RemoteCatalogClient::connect_with_signer(&endpoint, Duration::from_secs(60), signer).await;
-            if delay == Duration::from_secs(11) {
-                let client = result?;
-                assert!(
-                    started.elapsed() >= Duration::from_secs(11),
-                    "initial snapshot was truncated by the old 10s cap"
-                );
-                let reconciled = Instant::now();
-                assert!(
-                    client.reconcile().await.is_err(),
-                    "steady-state reconcile exceeded its 10s budget"
-                );
-                assert!(reconciled.elapsed() >= Duration::from_secs(9));
-                assert!(reconciled.elapsed() < Duration::from_secs(15));
-            } else {
-                assert!(result.is_err(), "initial snapshot exceeded its 30s budget");
-                assert!(started.elapsed() >= Duration::from_secs(29));
-                assert!(started.elapsed() < Duration::from_secs(35));
-            }
-            server.abort();
-            let _ = server.await;
         }
         Ok(())
     }

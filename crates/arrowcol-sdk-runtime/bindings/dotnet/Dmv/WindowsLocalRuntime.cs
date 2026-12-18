@@ -619,9 +619,9 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
 
     private sealed record RuntimeManifest(int Version, Dictionary<string, string>? Files);
 
-    internal sealed class BoundedLog(string path) : IDisposable
+    internal sealed class BoundedLog(string path, long limit = BoundedLog.DefaultLimit) : IDisposable
     {
-        private const long Limit = 1024L * 1024 * 1024;
+        internal const long DefaultLimit = 1024L * 1024 * 1024;
         private static readonly Regex AnsiStyle = new(
             @"\x1B\[[0-9;:]*m", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
         private readonly Queue<string> tail = new();
@@ -639,7 +639,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
                 if (tail.Count == 20) tail.Dequeue();
                 tail.Enqueue(line);
                 writer.WriteLine(line);
-                if (writer.BaseStream.Length < Limit) return;
+                if (writer.BaseStream.Length < limit) return;
                 writer.Dispose();
                 File.Move(path, path + ".1", overwrite: true);
                 writer = Open(path);
