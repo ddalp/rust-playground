@@ -84,7 +84,7 @@ no remote Cargo git dependency bypasses the submodule. After editing, rebuild
 the images you use.
 See [loadtest](../loadtest/README.md) for observing and testing the result.
 
-Reviewed states of `arrowcol/integration` are tagged `arrowcol-<yyyymmdd>`; the gitlink currently pins `arrowcol-20261204`. To inspect and deliberately move to a newer tag without discarding local work:
+Reviewed states of `arrowcol/integration` are tagged `arrowcol-<yyyymmdd>`; the gitlink currently pins `arrowcol-20261216`. To inspect and deliberately move to a newer tag without discarding local work:
 
 ```bash
 git -C submodules/otel-arrow fetch origin --tags
