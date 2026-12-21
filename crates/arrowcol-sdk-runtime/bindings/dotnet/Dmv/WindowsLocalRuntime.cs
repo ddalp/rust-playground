@@ -171,6 +171,12 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
     internal static string StartupDiagnostic(string phase, TimeSpan elapsed, TimeSpan budget) =>
         $"ArrowCol startup phase={phase} elapsed_ms={elapsed.TotalMilliseconds:F0} total_budget_ms={budget.TotalMilliseconds:F0}";
 
+    internal static void ReportStartupReady(Action<string> setPhase, CancellationToken startup)
+    {
+        setPhase("ready");
+        startup.ThrowIfCancellationRequested();
+    }
+
     [SupportedOSPlatform("windows")]
     private async Task StartProcessesAsync(CancellationToken startup, CancellationToken caller, Action<string> setPhase)
     {
@@ -211,7 +217,7 @@ public sealed class WindowsLocalRuntime : IAsyncDisposable
         await WaitReadyAsync(dataflowProcess, dataflowLog, "collector", async token =>
             await OkAsync(ReadyUrl, token).ConfigureAwait(false) && await OkAsync(StatusUrl, token).ConfigureAwait(false),
             startup, caller).ConfigureAwait(false);
-        setPhase("ready");
+        ReportStartupReady(setPhase, startup);
         running = true;
         foreach (var (process, name, log) in new[] { (catalogProcess, "catalog", catalogLog), (dataflowProcess, "collector", dataflowLog) })
             process.Exited += (_, _) => Unexpected(process, name, log);

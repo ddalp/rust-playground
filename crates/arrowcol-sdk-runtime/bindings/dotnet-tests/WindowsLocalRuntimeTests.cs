@@ -304,6 +304,39 @@ public sealed class WindowsLocalRuntimeTests
     }
 
     [Fact]
+    public void ReadyCallbackCannotCompleteAfterStartupBudgetExpires()
+    {
+        using var startup = new CancellationTokenSource();
+        var reported = false;
+
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            WindowsLocalRuntime.ReportStartupReady(phase =>
+            {
+                Assert.Equal("ready", phase);
+                reported = true;
+                startup.CancelAfter(TimeSpan.FromMilliseconds(20));
+                Assert.True(startup.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)),
+                    "startup budget did not expire while the ready callback was blocked");
+            }, startup.Token));
+
+        Assert.True(reported);
+        Assert.Equal(startup.Token, error.CancellationToken);
+    }
+
+    [Fact]
+    public void ReadyCallbackPreservesCallerCancellation()
+    {
+        using var caller = new CancellationTokenSource();
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
+
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            WindowsLocalRuntime.ReportStartupReady(_ => caller.Cancel(), startup.Token));
+
+        Assert.True(caller.IsCancellationRequested);
+        Assert.Equal(startup.Token, error.CancellationToken);
+    }
+
+    [Fact]
     public async Task PreparationTimeoutReportsTheActivePhaseAndSharedBudgetBeforeLaunchingChildren()
     {
         if (!OperatingSystem.IsWindows()) return;
